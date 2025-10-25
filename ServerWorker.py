@@ -25,7 +25,6 @@ class ServerWorker:
 		self.clientInfo = clientInfo
 		
 	def run(self):
-		print(f"[DEBUG] Request from user {self.clientInfo}")
 		threading.Thread(target=self.recvRtspRequest).start()
 	
 	def recvRtspRequest(self):
