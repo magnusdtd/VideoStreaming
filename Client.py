@@ -75,7 +75,11 @@ class Client:
 		"""Teardown button handler."""
 		self.sendRtspRequest(self.TEARDOWN)		
 		self.master.destroy() # Close the gui window
-		os.remove(CACHE_FILE_NAME + str(self.sessionId) + CACHE_FILE_EXT) # Delete the cache image from video
+		# Delete the cache image from video (ignore if it does not exist)
+		try:
+			os.remove(CACHE_FILE_NAME + str(self.sessionId) + CACHE_FILE_EXT)
+		except FileNotFoundError:
+			pass
 
 	def pauseMovie(self):
 		"""Pause button handler."""
@@ -93,6 +97,11 @@ class Client:
 	
 	def listenRtp(self):		
 		"""Listen for RTP packets."""
+		# Reassembly state for fragmented frames
+		self.expectedSeq = None
+		self.currentFrameTimestamp = None
+		self.currentFrameBuffer = bytearray()
+
 		while True:
 			try:
 				data = self.rtpSocket.recv(20480)
@@ -100,12 +109,41 @@ class Client:
 					rtpPacket = RtpPacket()
 					rtpPacket.decode(data)
 					
-					currFrameNbr = rtpPacket.seqNum()
-					print("Current Seq Num: " + str(currFrameNbr))
-										
-					if currFrameNbr > self.frameNbr: # Discard the late packet
-						self.frameNbr = currFrameNbr
-						self.updateMovie(self.writeFrame(rtpPacket.getPayload()))
+					seqNum = rtpPacket.seqNum()
+					timestamp = rtpPacket.timestamp()
+					marker = rtpPacket.marker()
+
+					print("Current Seq Num: " + str(seqNum))
+
+					# Initialize expected sequence on first packet
+					if self.expectedSeq is None:
+						self.expectedSeq = seqNum
+
+					# Detect gaps and discard partially built frame if there is loss
+					if seqNum != self.expectedSeq:
+						# Gap detected – drop any in-progress frame to avoid corrupt image
+						self.currentFrameBuffer = bytearray()
+						self.currentFrameTimestamp = None
+						# Move expected sequence forward to the newly received one
+						self.expectedSeq = seqNum
+
+					# New frame started (timestamp change)
+					if self.currentFrameTimestamp is None or timestamp != self.currentFrameTimestamp:
+						self.currentFrameTimestamp = timestamp
+						self.currentFrameBuffer = bytearray()
+
+					# Append fragment payload
+					self.currentFrameBuffer.extend(rtpPacket.getPayload())
+
+					# When marker bit is set, this is the last fragment of the frame
+					if marker == 1 and self.currentFrameBuffer:
+						self.frameNbr += 1
+						self.updateMovie(self.writeFrame(self.currentFrameBuffer))
+						self.currentFrameBuffer = bytearray()
+						self.currentFrameTimestamp = None
+
+					# Expect the next sequence number
+					self.expectedSeq = seqNum + 1
 			except:
 				# Stop listening upon requesting PAUSE or TEARDOWN
 				if self.playEvent.isSet(): 

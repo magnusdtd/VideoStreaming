@@ -7,10 +7,28 @@ class RtpPacket:
 	
 	def __init__(self):
 		pass
-		
-	def encode(self, version, padding, extension, cc, seqnum, marker, pt, ssrc, payload):
-		"""Encode the RTP packet with header fields and payload."""
-		timestamp = int(time())
+
+	def encode(
+		self, 
+		version, 
+		padding, 
+		extension, 
+		cc, 
+		seqnum, 
+		marker, 
+		pt, 
+		ssrc, 
+		payload, 
+		timestamp=None
+	):
+		"""Encode the RTP packet with header fields and payload.
+
+		Optionally accepts a timestamp so that multiple packets
+		belonging to the same video frame can share the same value.
+		"""
+		if timestamp is None:
+			timestamp = int(time())
+
 		header = bytearray(HEADER_SIZE)
 		#--------------
 		# TO COMPLETE
@@ -68,6 +86,10 @@ class RtpPacket:
 		"""Return payload type."""
 		pt = self.header[1] & 127
 		return int(pt)
+
+	def marker(self):
+		"""Return marker bit."""
+		return int(self.header[1] >> 7)
 	
 	def getPayload(self):
 		"""Return payload."""

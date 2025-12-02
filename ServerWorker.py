@@ -1,5 +1,6 @@
 from random import randint
 import sys, traceback, threading, socket
+from time import time
 
 from VideoStream import VideoStream
 from RtpPacket import RtpPacket
@@ -18,11 +19,22 @@ class ServerWorker:
 	OK_200 = 0
 	FILE_NOT_FOUND_404 = 1
 	CON_ERR_500 = 2
-	
+
+	# Approximate MTU for RTP payload (bytes)
+	MAX_RTP_PAYLOAD = 1200
+	# Base frame interval in seconds (initial ~20 fps).
+	BASE_FRAME_INTERVAL = 0.05
+	# Target bitrate in bits per second used for simple pacing.
+	TARGET_BITRATE = 2_000_000
+
 	clientInfo = {}
 	
 	def __init__(self, clientInfo):
 		self.clientInfo = clientInfo
+		# Running RTP sequence number (increment per packet).
+		self.seqnum = 0
+		# Current frame interval used for pacing (seconds).
+		self.frame_interval = self.BASE_FRAME_INTERVAL
 		
 	def run(self):
 		threading.Thread(target=self.recvRtspRequest).start()
@@ -33,7 +45,7 @@ class ServerWorker:
 		while True:            
 			data = connSocket.recv(256)
 			if data:
-				print("Data received:\n" + data.decode("utf-8"))
+				print("Data received:\n" + data.decode("utf-8"), flush=True)
 				self.processRtspRequest(data.decode("utf-8"))
 	
 	def processRtspRequest(self, data):
@@ -53,7 +65,7 @@ class ServerWorker:
 		if requestType == self.SETUP:
 			if self.state == self.INIT:
 				# Update state
-				print("processing SETUP\n")
+				print("processing SETUP\n", flush=True)
 				
 				try:
 					self.clientInfo['videoStream'] = VideoStream(filename)
@@ -73,7 +85,7 @@ class ServerWorker:
 		# Process PLAY request 		
 		elif requestType == self.PLAY:
 			if self.state == self.READY:
-				print("processing PLAY\n")
+				print("processing PLAY\n", flush=True)
 				self.state = self.PLAYING
 				
 				# Create a new socket for RTP/UDP
@@ -89,7 +101,7 @@ class ServerWorker:
 		# Process PAUSE request
 		elif requestType == self.PAUSE:
 			if self.state == self.PLAYING:
-				print("processing PAUSE\n")
+				print("processing PAUSE\n", flush=True)
 				self.state = self.READY
 				
 				self.clientInfo['event'].set()
@@ -98,7 +110,7 @@ class ServerWorker:
 		
 		# Process TEARDOWN request
 		elif requestType == self.TEARDOWN:
-			print("processing TEARDOWN\n")
+			print("processing TEARDOWN\n", flush=True)
 
 			self.clientInfo['event'].set()
 			
@@ -108,42 +120,120 @@ class ServerWorker:
 			self.clientInfo['rtpSocket'].close()
 			
 	def sendRtp(self):
-		"""Send RTP packets over UDP."""
-		while True:
-			self.clientInfo['event'].wait(0.05) 
-			
-			# Stop sending if request is PAUSE or TEARDOWN
-			if self.clientInfo['event'].isSet(): 
-				break 
-				
-			data = self.clientInfo['videoStream'].nextFrame()
-			if data: 
-				frameNumber = self.clientInfo['videoStream'].frameNbr()
-				try:
-					address = self.clientInfo['rtspSocket'][1][0]
-					port = int(self.clientInfo['rtpPort'])
-					self.clientInfo['rtpSocket'].sendto(self.makeRtp(data, frameNumber),(address,port))
-				except:
-					print("Connection Error")
-					#print('-'*60)
-					#traceback.print_exc(file=sys.stdout)
-					#print('-'*60)
+		"""Send RTP packets over UDP.
 
-	def makeRtp(self, payload, frameNbr):
-		"""RTP-packetize the video data."""
+		Frames are fragmented into multiple RTP packets if they exceed
+		the configured MAX_RTP_PAYLOAD size. All packets belonging to
+		the same frame share the same RTP timestamp and the marker bit
+		is set only on the last fragment.
+		"""
+		while True:
+			# Wait according to the current frame interval; exit early on pause/teardown.
+			if self.clientInfo['event'].wait(self.frame_interval):
+				break
+
+			data = self.clientInfo['videoStream'].nextFrame()
+			print(f"len(data) = {len(data)}", flush=True)
+			if not data:
+				continue
+
+			frame_length_bytes = len(data)
+			frame_bits = frame_length_bytes * 8
+
+			# Simple sender-side rate control: adapt frame interval based on frame size.
+			if frame_bits > 0:
+				min_interval_from_bitrate = frame_bits / float(self.TARGET_BITRATE)
+				self.frame_interval = max(self.BASE_FRAME_INTERVAL, min_interval_from_bitrate)
+
+			try:
+				address = self.clientInfo['rtspSocket'][1][0]
+				port = int(self.clientInfo['rtpPort'])
+				self._send_frame_fragments(data, address, port)
+			except Exception as e:
+				print(f"Error: {e}", flush=True)
+
+	def _send_frame_fragments(self, frame_data, address, port):
+		"""Fragment a single JPEG frame into RTP packets and send them."""
 		version = 2
 		padding = 0
 		extension = 0
 		cc = 0
-		marker = 0
-		pt = 26 # MJPEG type
-		seqnum = frameNbr
-		ssrc = 0 
-		
+		pt = 26  # MJPEG type
+		ssrc = 0
+
+		timestamp = int(time())
+		total_length = len(frame_data)
+
+		if total_length <= self.MAX_RTP_PAYLOAD:
+			# Single-packet frame.
+			self.seqnum += 1
+			marker = 1
+			packet = self._build_rtp_packet(
+				version,
+				padding,
+				extension,
+				cc,
+				self.seqnum,
+				marker,
+				pt,
+				ssrc,
+				frame_data,
+				timestamp,
+			)
+			self.clientInfo['rtpSocket'].sendto(packet, (address, port))
+			return
+
+		# Multi-packet frame: fragment payload.
+		offset = 0
+		while offset < total_length:
+			end = min(offset + self.MAX_RTP_PAYLOAD, total_length)
+			fragment = frame_data[offset:end]
+			offset = end
+
+			self.seqnum += 1
+			# Marker bit is set only on the last fragment of the frame.
+			marker = 1 if offset >= total_length else 0
+
+			packet = self._build_rtp_packet(
+				version,
+				padding,
+				extension,
+				cc,
+				self.seqnum,
+				marker,
+				pt,
+				ssrc,
+				fragment,
+				timestamp,
+			)
+			self.clientInfo['rtpSocket'].sendto(packet, (address, port))
+
+	def _build_rtp_packet(
+		self,
+		version, 
+		padding, 
+		extension, 
+		cc, seqnum, 
+		marker, 
+		pt, 
+		ssrc, 
+		payload, 
+		timestamp
+	):
+		"""Construct an RTP packet for a single fragment."""
 		rtpPacket = RtpPacket()
-		
-		rtpPacket.encode(version, padding, extension, cc, seqnum, marker, pt, ssrc, payload)
-		
+		rtpPacket.encode(
+			version, 
+			padding, 
+			extension, 
+			cc, 
+			seqnum, 
+			marker, 
+			pt, 
+			ssrc, 
+			payload, 
+			timestamp=timestamp
+		)
 		return rtpPacket.getPacket()
 		
 	def replyRtsp(self, code, seq):
