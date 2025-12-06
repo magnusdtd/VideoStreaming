@@ -20,21 +20,14 @@ class ServerWorker:
 	FILE_NOT_FOUND_404 = 1
 	CON_ERR_500 = 2
 
-	# Approximate MTU for RTP payload (bytes)
 	MAX_RTP_PAYLOAD = 1200
-	# Base frame interval in seconds (initial ~20 fps).
-	BASE_FRAME_INTERVAL = 0.01
-	# Target bitrate in bits per second used for simple pacing.
-	TARGET_BITRATE = 2_000_000
+	FRAME_INTERVAL = 0.01
 
 	clientInfo = {}
 	
 	def __init__(self, clientInfo):
 		self.clientInfo = clientInfo
-		# Running RTP sequence number (increment per packet).
-		self.seqnum = 0
-		# Current frame interval used for pacing (seconds).
-		self.frame_interval = self.BASE_FRAME_INTERVAL
+		self.seqnum = 0 # Running RTP sequence number (increment per packet).
 		
 	def run(self):
 		threading.Thread(target=self.recvRtspRequest).start()
@@ -129,20 +122,12 @@ class ServerWorker:
 		"""
 		while True:
 			# Wait according to the current frame interval; exit early on pause/teardown.
-			if self.clientInfo['event'].wait(self.frame_interval):
+			if self.clientInfo['event'].wait(self.FRAME_INTERVAL):
 				break
 
 			data = self.clientInfo['videoStream'].nextFrame()
 			if not data:
 				continue
-
-			frame_length_bytes = len(data)
-			frame_bits = frame_length_bytes * 8
-
-			# Simple sender-side rate control: adapt frame interval based on frame size.
-			if frame_bits > 0:
-				min_interval_from_bitrate = frame_bits / float(self.TARGET_BITRATE)
-				self.frame_interval = max(self.BASE_FRAME_INTERVAL, min_interval_from_bitrate)
 
 			try:
 				address = self.clientInfo['rtspSocket'][1][0]

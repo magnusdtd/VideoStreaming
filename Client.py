@@ -2,8 +2,10 @@ from tkinter import *
 import tkinter.messagebox as tkMessageBox
 from uu import encode
 from PIL import Image, ImageTk
+from io import BytesIO
 import socket, threading, sys, traceback, os
 import time
+import queue
 
 from RtpPacket import RtpPacket
 
@@ -21,6 +23,10 @@ class Client:
 	PAUSE = 2
 	TEARDOWN = 3
 	
+	FPS = 20
+	N = 100 # = QUEUE MAXIMUM SIZE
+	QUEUE_REFILL_THRESHOLD = 90
+	
 	# Initiation..
 	def __init__(self, master, serveraddr, serverport, rtpport, filename):
 		self.master = master
@@ -36,11 +42,21 @@ class Client:
 		self.teardownAcked = 0
 		self.connectToServer()
 		self.frameNbr = 0
-
-		# FPS-related attributes
-		self.frameTimes = []
-		self.lastFpsUpdate = time.time()
-		self.currentFps = 0
+		
+		# Client-side caching: Frame queue with max size N
+		self.frameQueue = queue.Queue(maxsize=self.N)
+		
+		# Threading events and flags
+		self.playEvent = threading.Event()
+		self.playEvent.clear()
+		self.rtpReceiverThread = None
+		self.uiConsumerThread = None
+		self.queueMonitorThread = None
+		
+		# State tracking for buffering/playing
+		self.isBuffering = False 
+		self.isPlaying = False
+		self.serverPlaying = False 
 		
 	def createWidgets(self):
 		"""Build GUI."""
@@ -48,34 +64,34 @@ class Client:
 		self.setup = Button(self.master, width=20, padx=3, pady=3)
 		self.setup["text"] = "Setup"
 		self.setup["command"] = self.setupMovie
-		self.setup.grid(row=2, column=0, padx=2, pady=2)
+		self.setup.grid(row=1, column=0, padx=2, pady=2)
 		
 		# Create Play button		
 		self.start = Button(self.master, width=20, padx=3, pady=3)
 		self.start["text"] = "Play"
 		self.start["command"] = self.playMovie
-		self.start.grid(row=2, column=1, padx=2, pady=2)
+		self.start.grid(row=1, column=1, padx=2, pady=2)
 		
 		# Create Pause button			
 		self.pause = Button(self.master, width=20, padx=3, pady=3)
 		self.pause["text"] = "Pause"
 		self.pause["command"] = self.pauseMovie
-		self.pause.grid(row=2, column=2, padx=2, pady=2)
+		self.pause.grid(row=1, column=2, padx=2, pady=2)
 		
 		# Create Teardown button
 		self.teardown = Button(self.master, width=20, padx=3, pady=3)
 		self.teardown["text"] = "Teardown"
 		self.teardown["command"] =  self.exitClient
-		self.teardown.grid(row=2, column=3, padx=2, pady=2)
+		self.teardown.grid(row=1, column=3, padx=2, pady=2)
 		
 		# Create a label to display the movie
 		self.label = Label(self.master, height=19)
-		self.label.grid(row=1, column=0, columnspan=4, sticky=W+E+N+S, padx=5, pady=5)
+		self.label.grid(row=0, column=0, columnspan=4, sticky=W+E+N+S, padx=5, pady=5)
 
-		# Create a label to show FPS
-		self.fps_label = Label(self.master, text="FPS: 0", font=("Arial", 12))
-		self.fps_label.grid(row=0, column=0, columnspan=4, sticky=W, padx=8, pady=1)
-	
+		# Create a label to show buffering state/messages
+		self.msg_label = Label(self.master, text="", font=("Arial", 12), fg="blue")
+		self.msg_label.grid(row=2, column=0, columnspan=4, sticky=W, padx=8, pady=3)
+
 	def setupMovie(self):
 		"""Setup button handler."""
 		if self.state == self.INIT:
@@ -83,27 +99,52 @@ class Client:
 	
 	def exitClient(self):
 		"""Teardown button handler."""
-		self.sendRtspRequest(self.TEARDOWN)		
-		self.master.destroy() # Close the gui window
-		# Delete the cache image from video (ignore if it does not exist)
+		# Stop all threads
+		self.isPlaying = False
+		self.isBuffering = False
+		self.playEvent.set()
+		
+		# Send teardown request
+		self.sendRtspRequest(self.TEARDOWN)
+		
+		# Clean up: clear the queue
 		try:
-			os.remove(CACHE_FILE_NAME + str(self.sessionId) + CACHE_FILE_EXT)
-		except FileNotFoundError:
+			while not self.frameQueue.empty():
+				try:
+					self.frameQueue.get_nowait()
+				except queue.Empty:
+					pass
+		except:
 			pass
+		
+		self.master.destroy() # Close the gui window
 
 	def pauseMovie(self):
 		"""Pause button handler."""
 		if self.state == self.PLAYING:
-			self.sendRtspRequest(self.PAUSE)
+			# Stop UI display but continue buffering
+			self.isPlaying = False
+			# Note: Buffering continues in background until queue reaches N
+			# The queue monitor will send PAUSE to server when queue is full
 	
 	def playMovie(self):
 		"""Play button handler."""
 		if self.state == self.READY:
-			# Create a new thread to listen for RTP packets
-			threading.Thread(target=self.listenRtp).start()
-			self.playEvent = threading.Event()
-			self.playEvent.clear()
-			self.sendRtspRequest(self.PLAY)
+			# Remove pre-buffering message if present
+			if hasattr(self, 'msg_label'):
+				self.msg_label.config(text="")
+			# Start UI consumer thread to display frames from queue
+			if self.uiConsumerThread is None or not self.uiConsumerThread.is_alive():
+				self.isPlaying = True
+				self.uiConsumerThread = threading.Thread(target=self.uiConsumer)
+				self.uiConsumerThread.daemon = True
+				self.uiConsumerThread.start()
+			
+			# Start queue monitor thread if not already running
+			if self.queueMonitorThread is None or not self.queueMonitorThread.is_alive():
+				self.queueMonitorThread = threading.Thread(target=self.monitorQueue)
+				self.queueMonitorThread.daemon = True
+				self.queueMonitorThread.start()
 	
 	def listenRtp(self):		
 		"""Listen for RTP packets."""
@@ -111,11 +152,6 @@ class Client:
 		self.expectedSeq = None
 		self.currentFrameTimestamp = None
 		self.currentFrameBuffer = bytearray()
-
-		# Reset FPS calculation variables on new play
-		self.frameTimes = []
-		self.lastFpsUpdate = time.time()
-		self.currentFps = 0
 
 		while True:
 			try:
@@ -153,24 +189,25 @@ class Client:
 					# When marker bit is set, this is the last fragment of the frame
 					if marker == 1 and self.currentFrameBuffer:
 						self.frameNbr += 1
-						self.updateMovie(self.writeFrame(self.currentFrameBuffer))
+						
+						# Store frame data directly in queue
+						frameData = bytes(self.currentFrameBuffer)
+						
+						# Push frame data to queue, blocks if queue is full.
+						try:
+							self.frameQueue.put(frameData, timeout=1.0)
+							print(f"Frame {self.frameNbr} added to queue. Queue size: {self.frameQueue.qsize()}")
+						except queue.Full:
+							print(f"Queue full! Dropping frame {self.frameNbr}")
+						
 						self.currentFrameBuffer = bytearray()
 						self.currentFrameTimestamp = None
 
-						# FPS tracking
-						now = time.time()
-						self.frameTimes.append(now)
-						# Remove any frames measured longer than 1 second ago
-						while self.frameTimes and now - self.frameTimes[0] > 1:
-							self.frameTimes.pop(0)
-						# Update FPS every 1 seconds or on each frame
-						if now - self.lastFpsUpdate > 1 or self.currentFps != len(self.frameTimes):
-							self.currentFps = len(self.frameTimes)
-							self.updateFpsLabel(self.currentFps)
-							self.lastFpsUpdate = now
-
 					# Expect the next sequence number
 					self.expectedSeq = seqNum + 1
+			except socket.timeout:
+				# Timeout is normal, continue listening
+				continue
 			except:
 				# Stop listening upon requesting PAUSE or TEARDOWN
 				if self.playEvent.isSet(): 
@@ -183,6 +220,67 @@ class Client:
 					self.rtpSocket.close()
 					break
 					
+	def uiConsumer(self):
+		"""UI consumer thread that displays frames from queue."""
+		minFrameInterval = 1.0 / self.FPS
+		lastFrameTime = time.time()
+		while self.isPlaying:
+			try:
+				# Calculate when the next frame should be displayed
+				now = time.time()
+				timeSinceLast = now - lastFrameTime
+				if timeSinceLast < minFrameInterval:
+					time.sleep(minFrameInterval - timeSinceLast)
+				lastFrameTime = time.time()
+
+				# Get frame data from queue (blocks if queue is empty)
+				frameData = self.frameQueue.get(timeout=0.1)
+				
+				# Update UI on main thread
+				self.master.after(0, lambda f=frameData: self.updateMovie(f))
+				
+				# Mark task as done
+				self.frameQueue.task_done()
+			except queue.Empty:
+				# Queue is empty, continue waiting
+				continue
+			except:
+				# Error or stopped playing
+				break
+	
+	def monitorQueue(self):
+		"""Monitor queue size and manage PLAY/PAUSE requests to server."""
+		checkInterval = 0.1
+		while self.isBuffering or self.isPlaying:
+			try:
+				queueSize = self.frameQueue.qsize()
+				
+				# If pre-buffering, show message
+				if self.isBuffering and hasattr(self, 'msg_label'):
+					msg = ""
+					if queueSize >= self.N:
+						msg = ""
+					else:
+						msg = f"Pre-buffering... ({queueSize}/{self.N} frames)"
+					self.master.after(0, lambda m=msg: self.msg_label.config(text=m))
+
+				# If queue reaches max size and server is playing, send PAUSE
+				if queueSize >= self.N and self.serverPlaying:
+					print(f"Queue full ({queueSize}), sending PAUSE to server")
+					self.sendRtspRequest(self.PAUSE)
+					# Note: serverPlaying will be updated in parseRtspReply
+				
+				# If queue drops below refill threshold and server is not playing, send PLAY
+				# Allow refill when in READY or PLAYING state (buffering can happen in both)
+				elif queueSize < self.QUEUE_REFILL_THRESHOLD and not self.serverPlaying and (self.state == self.READY or self.state == self.PLAYING):
+					print(f"Queue low ({queueSize}), sending PLAY to server")
+					self.sendRtspRequest(self.PLAY)
+					# Note: serverPlaying will be updated in parseRtspReply
+				
+				time.sleep(checkInterval)
+			except:
+				break
+	
 	def writeFrame(self, data):
 		"""Write the received frame to a temp image file. Return the image file."""
 		cachename = CACHE_FILE_NAME + str(self.sessionId) + CACHE_FILE_EXT
@@ -192,16 +290,13 @@ class Client:
 		
 		return cachename
 	
-	def updateMovie(self, imageFile):
+	def updateMovie(self, frameData):
 		"""Update the image file as video frame in the GUI."""
-		photo = ImageTk.PhotoImage(Image.open(imageFile))
+		image = Image.open(BytesIO(frameData))
+		photo = ImageTk.PhotoImage(image)
 		self.label.configure(image = photo, height=288) 
 		self.label.image = photo
 
-	def updateFpsLabel(self, fps_value):
-		"""Update the FPS value in the GUI label."""
-		self.fps_label.config(text=f"FPS: {fps_value}")
-		
 	def connectToServer(self):
 		"""Connect to the Server. Start a new RTSP/TCP session."""
 		self.rtspSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -229,7 +324,8 @@ class Client:
 			self.requestSent = self.SETUP
 		
 		# Play request
-		elif requestCode == self.PLAY and self.state == self.READY:
+		# Allow PLAY when READY (normal case) or when already PLAYING (queue monitor refill)
+		elif requestCode == self.PLAY and (self.state == self.READY or self.state == self.PLAYING):
 			# Update RTSP sequence number.
 			self.rtspSeq += 1
 			
@@ -240,7 +336,8 @@ class Client:
 			self.requestSent = self.PLAY
 		
 		# Pause request
-		elif requestCode == self.PAUSE and self.state == self.PLAYING:
+		# Allow PAUSE when PLAYING (normal case) or when READY (queue monitor pause)
+		elif requestCode == self.PAUSE and (self.state == self.PLAYING or self.state == self.READY):
 			# Update RTSP sequence number.
 			self.rtspSeq += 1
 			
@@ -306,14 +403,40 @@ class Client:
 						self.state = self.READY
 						
 						# Open RTP port.
-						self.openRtpPort() 
+						self.openRtpPort()
+						
+						# Start pre-buffering: automatically send PLAY to start receiving frames
+						# This will buffer frames in the queue up to N
+						self.isBuffering = True
+						# Show buffering message
+						if hasattr(self, 'msg_label'):
+							self.master.after(0, lambda: self.msg_label.config(text=f"Pre-buffering... (0/{self.N} frames)"))
+						self.sendRtspRequest(self.PLAY) 
 					elif self.requestSent == self.PLAY:
 						self.state = self.PLAYING
+						self.serverPlaying = True
+
+						# Remove pre-buffering message if present and playing starts
+						if hasattr(self, 'msg_label') and self.isBuffering is True and self.isPlaying is True:
+							self.master.after(0, lambda: self.msg_label.config(text=""))
+						# Start RTP receiver thread if not already running
+						if self.rtpReceiverThread is None or not self.rtpReceiverThread.is_alive():
+							self.rtpReceiverThread = threading.Thread(target=self.listenRtp)
+							self.rtpReceiverThread.daemon = True
+							self.rtpReceiverThread.start()
+						
+						# Start queue monitor thread if not already running
+						if self.queueMonitorThread is None or not self.queueMonitorThread.is_alive():
+							self.queueMonitorThread = threading.Thread(target=self.monitorQueue)
+							self.queueMonitorThread.daemon = True
+							self.queueMonitorThread.start()
+						
 					elif self.requestSent == self.PAUSE:
 						self.state = self.READY
+						self.serverPlaying = False
 						
-						# The play thread exits. A new thread is created on resume.
-						self.playEvent.set()
+						# The RTP receiver thread continues running (it will block on recv)
+						# We don't stop it, just pause the server from sending
 					elif self.requestSent == self.TEARDOWN:
 						self.state = self.INIT
 						
