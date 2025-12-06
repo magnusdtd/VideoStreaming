@@ -23,7 +23,7 @@ class ServerWorker:
 	# Approximate MTU for RTP payload (bytes)
 	MAX_RTP_PAYLOAD = 1200
 	# Base frame interval in seconds (initial ~20 fps).
-	BASE_FRAME_INTERVAL = 0.05
+	BASE_FRAME_INTERVAL = 0.01
 	# Target bitrate in bits per second used for simple pacing.
 	TARGET_BITRATE = 2_000_000
 
@@ -133,7 +133,6 @@ class ServerWorker:
 				break
 
 			data = self.clientInfo['videoStream'].nextFrame()
-			print(f"len(data) = {len(data)}", flush=True)
 			if not data:
 				continue
 
@@ -181,6 +180,7 @@ class ServerWorker:
 				timestamp,
 			)
 			self.clientInfo['rtpSocket'].sendto(packet, (address, port))
+			print(f"Sent {total_length} bytes", flush=True)
 			return
 
 		# Multi-packet frame: fragment payload.
@@ -207,6 +207,7 @@ class ServerWorker:
 				timestamp,
 			)
 			self.clientInfo['rtpSocket'].sendto(packet, (address, port))
+			print(f"Sent a {len(frame_data)} bytes fragment", flush=True)
 
 	def _build_rtp_packet(
 		self,

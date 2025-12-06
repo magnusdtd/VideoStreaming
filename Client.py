@@ -3,6 +3,7 @@ import tkinter.messagebox as tkMessageBox
 from uu import encode
 from PIL import Image, ImageTk
 import socket, threading, sys, traceback, os
+import time
 
 from RtpPacket import RtpPacket
 
@@ -35,6 +36,11 @@ class Client:
 		self.teardownAcked = 0
 		self.connectToServer()
 		self.frameNbr = 0
+
+		# FPS-related attributes
+		self.frameTimes = []
+		self.lastFpsUpdate = time.time()
+		self.currentFps = 0
 		
 	def createWidgets(self):
 		"""Build GUI."""
@@ -42,29 +48,33 @@ class Client:
 		self.setup = Button(self.master, width=20, padx=3, pady=3)
 		self.setup["text"] = "Setup"
 		self.setup["command"] = self.setupMovie
-		self.setup.grid(row=1, column=0, padx=2, pady=2)
+		self.setup.grid(row=2, column=0, padx=2, pady=2)
 		
 		# Create Play button		
 		self.start = Button(self.master, width=20, padx=3, pady=3)
 		self.start["text"] = "Play"
 		self.start["command"] = self.playMovie
-		self.start.grid(row=1, column=1, padx=2, pady=2)
+		self.start.grid(row=2, column=1, padx=2, pady=2)
 		
 		# Create Pause button			
 		self.pause = Button(self.master, width=20, padx=3, pady=3)
 		self.pause["text"] = "Pause"
 		self.pause["command"] = self.pauseMovie
-		self.pause.grid(row=1, column=2, padx=2, pady=2)
+		self.pause.grid(row=2, column=2, padx=2, pady=2)
 		
 		# Create Teardown button
 		self.teardown = Button(self.master, width=20, padx=3, pady=3)
 		self.teardown["text"] = "Teardown"
 		self.teardown["command"] =  self.exitClient
-		self.teardown.grid(row=1, column=3, padx=2, pady=2)
+		self.teardown.grid(row=2, column=3, padx=2, pady=2)
 		
 		# Create a label to display the movie
 		self.label = Label(self.master, height=19)
-		self.label.grid(row=0, column=0, columnspan=4, sticky=W+E+N+S, padx=5, pady=5) 
+		self.label.grid(row=1, column=0, columnspan=4, sticky=W+E+N+S, padx=5, pady=5)
+
+		# Create a label to show FPS
+		self.fps_label = Label(self.master, text="FPS: 0", font=("Arial", 12))
+		self.fps_label.grid(row=0, column=0, columnspan=4, sticky=W, padx=8, pady=1)
 	
 	def setupMovie(self):
 		"""Setup button handler."""
@@ -101,6 +111,11 @@ class Client:
 		self.expectedSeq = None
 		self.currentFrameTimestamp = None
 		self.currentFrameBuffer = bytearray()
+
+		# Reset FPS calculation variables on new play
+		self.frameTimes = []
+		self.lastFpsUpdate = time.time()
+		self.currentFps = 0
 
 		while True:
 			try:
@@ -142,6 +157,18 @@ class Client:
 						self.currentFrameBuffer = bytearray()
 						self.currentFrameTimestamp = None
 
+						# FPS tracking
+						now = time.time()
+						self.frameTimes.append(now)
+						# Remove any frames measured longer than 1 second ago
+						while self.frameTimes and now - self.frameTimes[0] > 1:
+							self.frameTimes.pop(0)
+						# Update FPS every 1 seconds or on each frame
+						if now - self.lastFpsUpdate > 1 or self.currentFps != len(self.frameTimes):
+							self.currentFps = len(self.frameTimes)
+							self.updateFpsLabel(self.currentFps)
+							self.lastFpsUpdate = now
+
 					# Expect the next sequence number
 					self.expectedSeq = seqNum + 1
 			except:
@@ -170,6 +197,10 @@ class Client:
 		photo = ImageTk.PhotoImage(Image.open(imageFile))
 		self.label.configure(image = photo, height=288) 
 		self.label.image = photo
+
+	def updateFpsLabel(self, fps_value):
+		"""Update the FPS value in the GUI label."""
+		self.fps_label.config(text=f"FPS: {fps_value}")
 		
 	def connectToServer(self):
 		"""Connect to the Server. Start a new RTSP/TCP session."""
