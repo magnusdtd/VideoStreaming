@@ -135,7 +135,7 @@ class Client:
 
 	def pauseMovie(self):
 		"""Pause button handler."""
-		if self.state == self.PLAYING:
+		if self.state == self.PLAYING or self.state == self.READY:
 			# Stop UI display but continue buffering
 			self.isPlaying = False
 			# Note: Buffering continues in background until queue reaches N
