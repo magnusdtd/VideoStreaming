@@ -8,9 +8,7 @@ import time
 import queue
 
 from RtpPacket import RtpPacket
-
-CACHE_FILE_NAME = "cache-"
-CACHE_FILE_EXT = ".jpg"
+from RtcpPacket import RtcpPacket
 
 class Client:
 	INIT = 0
@@ -57,6 +55,22 @@ class Client:
 		self.isBuffering = False 
 		self.isPlaying = False
 		self.serverPlaying = False 
+		
+		# Packet loss tracking and network statistics
+		self.totalPacketsReceived = 0
+		self.totalPacketsLost = 0
+		self.lastSeqNum = None
+		self.packetsSinceLastReport = 0
+		self.lostPacketsSinceLastReport = 0
+		self.highestSeqReceived = 0
+		self.baseSeqNum = None
+		self.rtcpInterval = 5.0  # Send RTCP reports every 5 seconds
+		self.rtcpSocket = None
+		self.rtcpThread = None
+		self.clientSSRC = 0x12345678  # Client's SSRC identifier
+		self.serverSSRC = 0  # Will be set from RTP packets
+		self.lastSRTimestamp = 0  # Last Sender Report timestamp (for DLSR calculation)
+		self.lastSRReceivedTime = 0  # Time when last SR was received 
 		
 	def createWidgets(self):
 		"""Build GUI."""
@@ -163,20 +177,44 @@ class Client:
 					seqNum = rtpPacket.seqNum()
 					timestamp = rtpPacket.timestamp()
 					marker = rtpPacket.marker()
+					
+					# Extract SSRC from RTP packet (for RTCP reporting)
+					# SSRC is in bytes 8-11 of RTP header
+					if len(data) >= 12:
+						self.serverSSRC = (data[8] << 24) | (data[9] << 16) | (data[10] << 8) | data[11]
 
 					print("Current Seq Num: " + str(seqNum))
 
 					# Initialize expected sequence on first packet
 					if self.expectedSeq is None:
 						self.expectedSeq = seqNum
-
+						self.baseSeqNum = seqNum
+						self.highestSeqReceived = seqNum
+					
+					# Track packet loss statistics
+					self.totalPacketsReceived += 1
+					self.packetsSinceLastReport += 1
+					
 					# Detect gaps and discard partially built frame if there is loss
 					if seqNum != self.expectedSeq:
+						# Calculate lost packets (handle sequence number wrap-around)
+						seqDiff = (seqNum - self.expectedSeq) & 0xFFFF
+						if seqDiff > 0:
+							lostCount = seqDiff - 1  # Number of packets lost
+							self.totalPacketsLost += lostCount
+							self.lostPacketsSinceLastReport += lostCount
+							print(f"Packet loss detected: {lostCount} packets lost (expected {self.expectedSeq}, got {seqNum})")
+						
 						# Gap detected – drop any in-progress frame to avoid corrupt image
 						self.currentFrameBuffer = bytearray()
 						self.currentFrameTimestamp = None
 						# Move expected sequence forward to the newly received one
 						self.expectedSeq = seqNum
+					
+					# Update highest sequence number received
+					seqDiff = (seqNum - self.highestSeqReceived) & 0xFFFF
+					if seqDiff < 0x8000:  # Normal progression (not wrap-around)
+						self.highestSeqReceived = seqNum
 
 					# New frame started (timestamp change)
 					if self.currentFrameTimestamp is None or timestamp != self.currentFrameTimestamp:
@@ -280,15 +318,6 @@ class Client:
 				time.sleep(checkInterval)
 			except:
 				break
-	
-	def writeFrame(self, data):
-		"""Write the received frame to a temp image file. Return the image file."""
-		cachename = CACHE_FILE_NAME + str(self.sessionId) + CACHE_FILE_EXT
-		file = open(cachename, "wb")
-		file.write(data)
-		file.close()
-		
-		return cachename
 	
 	def updateMovie(self, frameData):
 		"""Update the image file as video frame in the GUI."""
@@ -431,6 +460,12 @@ class Client:
 							self.queueMonitorThread.daemon = True
 							self.queueMonitorThread.start()
 						
+						# Start RTCP sender thread if RTCP socket is available
+						if self.rtcpSocket and (self.rtcpThread is None or not self.rtcpThread.is_alive()):
+							self.rtcpThread = threading.Thread(target=self.sendRtcpReports)
+							self.rtcpThread.daemon = True
+							self.rtcpThread.start()
+						
 					elif self.requestSent == self.PAUSE:
 						self.state = self.READY
 						self.serverPlaying = False
@@ -459,7 +494,101 @@ class Client:
 			self.rtpSocket.bind(('', self.rtpPort))
 		except:
 			tkMessageBox.showwarning('Unable to Bind', 'Unable to bind PORT=%d' %self.rtpPort)
+		
+		# Create RTCP socket (typically RTP port + 1)
+		try:
+			self.rtcpSocket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+			rtcpPort = self.rtpPort + 1
+			self.rtcpSocket.bind(('', rtcpPort))
+			print(f"[Client] RTCP socket bound to port {rtcpPort}")
+		except:
+			print(f"[Client] Warning: Could not bind RTCP port {rtcpPort}, RTCP reporting disabled")
+			self.rtcpSocket = None
 
+	def sendRtcpReports(self):
+		"""Periodically send RTCP Receiver Reports to the server."""
+		if not self.rtcpSocket:
+			return
+		
+		while self.state != self.INIT and not self.playEvent.isSet():
+			try:
+				time.sleep(self.rtcpInterval)
+				
+				if self.totalPacketsReceived == 0 or self.serverSSRC == 0:
+					continue
+				
+				# Calculate statistics
+				fraction_lost = self.calculateFractionLost()
+				cumulative_lost = self.totalPacketsLost
+				extended_seq = self.calculateExtendedSeq()
+				jitter = 0  # Simplified - could calculate interarrival jitter
+				lsr = self.lastSRTimestamp
+				dlsr = self.calculateDLSR()
+				
+				# Create and send RTCP Receiver Report
+				rtcpPacket = RtcpPacket()
+				rtcpPacket.encode_receiver_report(
+					ssrc=self.clientSSRC,
+					source_ssrc=self.serverSSRC,
+					fraction_lost=fraction_lost,
+					cumulative_lost=cumulative_lost,
+					extended_seq=extended_seq,
+					jitter=jitter,
+					lsr=lsr,
+					dlsr=dlsr
+				)
+				
+				# Send to server's RTCP port (server RTSP port + 1)
+				serverRtcpPort = self.serverPort + 1
+				self.rtcpSocket.sendto(rtcpPacket.get_packet(), (self.serverAddr, serverRtcpPort))
+				
+				packet_loss_rate = (self.totalPacketsLost / max(self.totalPacketsReceived + self.totalPacketsLost, 1)) * 100
+				print(f"[RTCP] Sent Receiver Report: Loss={packet_loss_rate:.2f}%, "
+				      f"Fraction Lost={fraction_lost}, Cumulative Lost={cumulative_lost}, "
+				      f"Total Received={self.totalPacketsReceived}")
+				
+				# Reset counters for next interval
+				self.packetsSinceLastReport = 0
+				self.lostPacketsSinceLastReport = 0
+				
+			except Exception as e:
+				print(f"[RTCP] Error sending report: {e}")
+				if self.playEvent.isSet():
+					break
+	
+	def calculateFractionLost(self):
+		"""Calculate 8-bit fraction of packets lost since last report."""
+		if self.packetsSinceLastReport == 0:
+			return 0
+		
+		# Fraction lost = (lost packets / expected packets) * 256
+		expected = self.packetsSinceLastReport + self.lostPacketsSinceLastReport
+		if expected == 0:
+			return 0
+		
+		fraction = int((self.lostPacketsSinceLastReport / expected) * 256)
+		return min(255, max(0, fraction))
+	
+	def calculateExtendedSeq(self):
+		"""Calculate extended highest sequence number received."""
+		if self.baseSeqNum is None:
+			return 0
+		
+		# Extended sequence = cycle count * 65536 + highest_seq
+		# For simplicity, we'll use a cycle counter based on wrap-arounds
+		# This is a simplified version - full implementation would track cycles
+		return self.highestSeqReceived
+	
+	def calculateDLSR(self):
+		"""Calculate Delay Since Last SR (DLSR) in 1/65536 seconds."""
+		if self.lastSRReceivedTime == 0:
+			return 0
+		
+		# DLSR = (current_time - last_SR_time) * 65536
+		delay_seconds = time.time() - self.lastSRReceivedTime
+		dlsr = int(delay_seconds * 65536)
+		return dlsr
+	
 	def handler(self):
 		"""Handler on explicitly closing the GUI window."""
 		self.pauseMovie()
