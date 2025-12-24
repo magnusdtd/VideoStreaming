@@ -61,7 +61,7 @@ Welcome to the video streaming lab where you'll build a client and server for st
 
 A window will pop up for RTSP controls:
 
-![Sample Client Window](imgs/window.png)
+![Sample Client Window](../imgs/window.png)
 
 ---
 
@@ -140,6 +140,7 @@ S: Session: 123456
 #### State Machine
 Maintain client state: e.g., `INIT` → `READY` → `PLAYING` → `READY` for pause, etc.
 
+![State Machine](../imgs/client_state.png)
 ---
 
 ## Server-Side: RTP Packetization
@@ -166,7 +167,7 @@ Packet header = **12 bytes**.
 
 **Diagram:**
 
-![RTP Packet Structure](imgs/RTP_packet.png)
+![RTP Packet Structure](../imgs/RTP_packet.png)
 
 - Fill in all RTP packet header fields in the `header` bytearray.
 - Copy the frame data into the RTP packet payload.
