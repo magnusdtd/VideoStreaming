@@ -1,3 +1,7 @@
+# Video Streaming with RTSP and RTP 
+
+This project demonstrates a video streaming application using the Real-Time Streaming Protocol (RTSP) and Real-time Transport Protocol (RTP).
+
 # Installation Guide
 
 ## 1. Install Dependencies
